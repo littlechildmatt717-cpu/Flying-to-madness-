@@ -1,0 +1,196 @@
+# Flying to Madness: runs every time you change the files on the main branch.
+#  1. Puts the game online with GitHub Pages
+#  2. Builds an Android test app (.apk) you can install on your phone
+#  3. Builds a Google Play bundle (.aab), but only once you have added your signing key as secrets
+# The game needs no npm packages of its own, so there is nothing to install or "npm build" for the website.
+
+name: Build Flying to Madness
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-flying-to-madness
+  cancel-in-progress: false
+
+env:
+  # The app's permanent ID on Google Play. Change it now if you want a different one;
+  # it can never be changed after the first upload to Play.
+  APP_ID: com.flyingtomadness.game
+  APP_NAME: Flying to Madness
+
+jobs:
+  website:
+    name: Put the game online
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Get the game files
+        uses: actions/checkout@v6
+
+      - name: Gather the files for the website
+        run: |
+          mkdir -p site
+          cp index.html manifest.webmanifest sw.js favicon.ico site/
+          cp -r icons site/
+          if [ -d media ]; then cp -r media site/; fi
+
+      - name: Set up GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload the website
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+
+      - name: Publish the website
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+  android:
+    name: Build the Android app
+    runs-on: ubuntu-latest
+    env:
+      KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+    steps:
+      - name: Get the game files
+        uses: actions/checkout@v6
+
+      - name: Install Node.js 22
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: Install Java 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Make the Android app project (Capacitor 8)
+        run: |
+          mkdir -p app/www
+          cp index.html manifest.webmanifest favicon.ico app/www/
+          cp -r icons app/www/
+          if [ -d media ]; then cp -r media app/www/; fi
+          cd app
+          cat > package.json <<EOF
+          {"name": "flying-to-madness", "version": "1.0.0", "private": true}
+          EOF
+          npm install --no-audit --no-fund @capacitor/core@^8 @capacitor/cli@^8 @capacitor/android@^8
+          cat > capacitor.config.json <<EOF
+          {
+            "appId": "${APP_ID}",
+            "appName": "${APP_NAME}",
+            "webDir": "www",
+            "backgroundColor": "#000000",
+            "plugins": { "SystemBars": { "hidden": true, "initialViewportFitValueHint": "cover" } }
+          }
+          EOF
+          npx cap add android
+          npx cap sync android
+
+      - name: Set the version number
+        run: |
+          cd app/android/app
+          sed -i -E "s/versionCode [0-9]+/versionCode ${GITHUB_RUN_NUMBER}/; s/versionName \"[^\"]*\"/versionName \"1.0.${GITHUB_RUN_NUMBER}\"/" build.gradle
+          grep -E "versionCode|versionName" build.gradle
+
+      - name: Use the Tod icon and a black loading screen
+        run: |
+          python3 -m pip install --user --quiet --break-system-packages pillow 2>/dev/null || python3 -m pip install --user --quiet pillow
+          python3 - <<'EOF'
+          import glob, os, shutil
+          from PIL import Image, ImageDraw
+          res = 'app/android/app/src/main/res'
+          icon = Image.open('icons/icon-512.png').convert('RGBA')
+          fg = Image.open('icons/icon-maskable-512.png').convert('RGBA')
+          for d, s in {'mdpi': 48, 'hdpi': 72, 'xhdpi': 96, 'xxhdpi': 144, 'xxxhdpi': 192}.items():
+              folder = f'{res}/mipmap-{d}'
+              os.makedirs(folder, exist_ok=True)
+              sq = icon.resize((s, s), Image.LANCZOS)
+              sq.save(f'{folder}/ic_launcher.png')
+              mask = Image.new('L', (s, s), 0)
+              ImageDraw.Draw(mask).ellipse((0, 0, s - 1, s - 1), fill=255)
+              rnd = Image.new('RGBA', (s, s), (0, 0, 0, 0))
+              rnd.paste(sq, (0, 0), mask)
+              rnd.save(f'{folder}/ic_launcher_round.png')
+              f = s * 108 // 48
+              fg.resize((f, f), Image.LANCZOS).save(f'{folder}/ic_launcher_foreground.png')
+          bg = f'{res}/values/ic_launcher_background.xml'
+          if os.path.exists(bg):
+              r, g, b, _ = fg.getpixel((4, 4))
+              open(bg, 'w').write(f'<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#{r:02X}{g:02X}{b:02X}</color>\n</resources>\n')
+              os.makedirs(f'{res}/mipmap-anydpi-v26', exist_ok=True)
+              xml = '<?xml version="1.0" encoding="utf-8"?>\n<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n    <background android:drawable="@color/ic_launcher_background"/>\n    <foreground android:drawable="@mipmap/ic_launcher_foreground"/>\n</adaptive-icon>\n'
+              for n in ('ic_launcher.xml', 'ic_launcher_round.xml'):
+                  open(f'{res}/mipmap-anydpi-v26/{n}', 'w').write(xml)
+          else:
+              shutil.rmtree(f'{res}/mipmap-anydpi-v26', ignore_errors=True)
+          art_path = 'media/images/poster.jpg' if os.path.exists('media/images/poster.jpg') else 'icons/icon-512.png'
+          art = Image.open(art_path).convert('RGB')
+          for p in glob.glob(f'{res}/drawable*/splash.png'):
+              w, h = Image.open(p).size
+              k = min(w * 0.8 / art.width, h * 0.6 / art.height)
+              a = art.resize((max(1, int(art.width * k)), max(1, int(art.height * k))), Image.LANCZOS)
+              out = Image.new('RGB', (w, h), (0, 0, 0))
+              out.paste(a, ((w - a.width) // 2, (h - a.height) // 2))
+              out.save(p)
+          print('Tod icon and loading screens added')
+          EOF
+
+      - name: Build the test app (.apk)
+        run: |
+          cd app/android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+          mkdir -p ../../out
+          cp app/build/outputs/apk/debug/app-debug.apk ../../out/flying-to-madness-test.apk
+
+      - name: Build and sign the Google Play bundle (.aab)
+        if: env.KEYSTORE_BASE64 != ''
+        run: |
+          cd app/android
+          ./gradlew bundleRelease --no-daemon
+          echo "$KEYSTORE_BASE64" | base64 -di > "$RUNNER_TEMP/upload.jks"
+          jarsigner -sigalg SHA256withRSA -digestalg SHA-256 -keystore "$RUNNER_TEMP/upload.jks" \
+            -storepass "$KEYSTORE_PASSWORD" -keypass "${KEY_PASSWORD:-$KEYSTORE_PASSWORD}" \
+            app/build/outputs/bundle/release/app-release.aab "$KEY_ALIAS"
+          rm -f "$RUNNER_TEMP/upload.jks"
+          cp app/build/outputs/bundle/release/app-release.aab ../../out/flying-to-madness-play-store.aab
+
+      - name: Save the app files
+        uses: actions/upload-artifact@v6
+        with:
+          name: flying-to-madness-android
+          path: out/
+          retention-days: 30
+
+      - name: Write a summary
+        run: |
+          {
+            echo "### Flying to Madness build ${GITHUB_RUN_NUMBER}"
+            echo ""
+            echo "Download **flying-to-madness-android** from the Artifacts section at the bottom of this page."
+            echo ""
+            echo "- \`flying-to-madness-test.apk\`: install this on your phone to test the app"
+            if [ -n "$KEYSTORE_BASE64" ]; then
+              echo "- \`flying-to-madness-play-store.aab\`: upload this to Google Play (version code ${GITHUB_RUN_NUMBER})"
+            else
+              echo "- No Google Play bundle this time: add the 4 ANDROID_ signing secrets to get one"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
