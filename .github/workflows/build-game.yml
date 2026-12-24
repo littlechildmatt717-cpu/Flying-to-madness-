@@ -26,15 +26,12 @@ env:
 
 jobs:
   website:
-    name: Put the game online
+    name: Get the website ready
     runs-on: ubuntu-latest
     permissions:
       contents: read
       pages: write
       id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Get the game files
         uses: actions/checkout@v6
@@ -50,10 +47,21 @@ jobs:
         uses: actions/configure-pages@v5
 
       - name: Upload the website
-        uses: actions/upload-pages-artifact@v4
+        uses: actions/upload-pages-artifact@v5
         with:
           path: site
 
+  publish:
+    name: Put the game online
+    needs: website
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - name: Publish the website
         id: deployment
         uses: actions/deploy-pages@v4
